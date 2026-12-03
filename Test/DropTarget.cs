@@ -16,6 +16,23 @@ namespace AbasDropTest
         private readonly ListBox _list = new ListBox();
         private readonly Label _hint = new Label();
 
+        // Jeder Drop wird zusaetzlich in diese Datei geschrieben, damit automatisierte
+        // Durchlaeufe (Massentests) ihn auswerten koennen. Pfad per Umgebungsvariable
+        // ABASDROPTEST_LOG ueberschreibbar, Standard: %TEMP%\AbasDropTest.log
+        private static readonly string LogPath =
+            Environment.GetEnvironmentVariable("ABASDROPTEST_LOG")
+            ?? System.IO.Path.Combine(System.IO.Path.GetTempPath(), "AbasDropTest.log");
+
+        private static void WriteLog(string line)
+        {
+            try
+            {
+                System.IO.File.AppendAllText(LogPath,
+                    DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + line + Environment.NewLine);
+            }
+            catch { }
+        }
+
         public DropForm()
         {
             Text = "ABAS-Ersatz – nur echte Dateipfade (CF_HDROP)";
@@ -54,6 +71,7 @@ namespace AbasDropTest
                 _hint.BackColor = Color.FromArgb(255, 210, 210); // rot = abgelehnt
                 var formats = e.Data.GetFormats();
                 _list.Items.Add("[ABGELEHNT] Kein CF_HDROP. Angebotene Formate: " + string.Join(", ", formats));
+                WriteLog("ABGELEHNT " + string.Join(",", formats));
             }
         }
 
@@ -64,8 +82,14 @@ namespace AbasDropTest
             {
                 var files = (string[])e.Data.GetData(DataFormats.FileDrop);
                 _list.Items.Add("=== " + DateTime.Now.ToString("HH:mm:ss") + " : " + files.Length + " Datei(en) empfangen ===");
+                WriteLog("DROP " + files.Length);
                 foreach (var f in files)
+                {
                     _list.Items.Add("   " + f);
+                    bool exists = System.IO.File.Exists(f);
+                    long len = exists ? new System.IO.FileInfo(f).Length : -1;
+                    WriteLog("  FILE " + (exists ? "OK " : "FEHLT ") + len + " " + f);
+                }
             }
         }
 
@@ -73,7 +97,16 @@ namespace AbasDropTest
         public static void Main()
         {
             Application.EnableVisualStyles();
-            Application.Run(new DropForm());
+            var form = new DropForm();
+            // Optional feste Position fuer automatisierte Tests: AbasDropTest.exe x y w h
+            var args = Environment.GetCommandLineArgs();
+            if (args.Length >= 5)
+            {
+                form.StartPosition = FormStartPosition.Manual;
+                form.Bounds = new Rectangle(int.Parse(args[1]), int.Parse(args[2]),
+                                            int.Parse(args[3]), int.Parse(args[4]));
+            }
+            Application.Run(form);
         }
     }
 }

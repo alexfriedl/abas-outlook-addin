@@ -11,38 +11,41 @@ Das Add-in hat genau einen Zweck: **Mails und Anhänge aus Outlook ins ABAS beko
 das Add-in geht das nicht, weil ABAS nur echte Dateien annimmt und Outlook beim Ziehen keine
 echte Datei herausgibt (technischer Hintergrund unter [Funktionsweise](#funktionsweise)).
 
-> **Ab v1.6.0 wird mit der RECHTEN Maustaste gezogen.** Die linke Maustaste gehört wieder
-> vollständig Outlook – Verschieben, Text markieren, Outlooks eigener Anhang-Drag laufen
-> unverändert, das Add-in bekommt davon gar nichts mit.
+> **Ab v1.7.0: Taste A gedrückt halten und mit der LINKEN Maustaste ziehen.** Ohne A gehört
+> die linke Maustaste vollständig Outlook – Verschieben, Text markieren, Outlooks eigener
+> Anhang-Drag laufen unverändert. (v1.6.0 nutzte die rechte Maustaste, das war beim Kunden
+> unzuverlässig, siehe [Was v1.7.0 behebt](#was-v170-behebt).)
 
 **1. Eine Mail ins ABAS ziehen**  
-Mail in der Liste anklicken, dann mit **gedrückter rechter Maustaste** ins ABAS ziehen.
+Mail in der Liste anklicken, **A gedrückt halten** und die Mail mit der linken Maustaste ins
+ABAS ziehen. A kann losgelassen werden, sobald gezogen wird.
 Dort landet die komplette Mail als Datei, also mit Absender, Betreff, Text und allem, was
 drin hängt.
 
 **2. Mehrere Mails auf einmal ziehen**  
-Mit Strg oder Shift mehrere markieren und zusammen rüberziehen (ebenfalls rechte Taste).
+Mit Strg oder Shift mehrere markieren und zusammen rüberziehen (ebenfalls A + linke Taste).
 
 **3. Mail plus Anhänge einzeln ablegen**  
-Beim Ziehen zusätzlich die **Strg-Taste** gedrückt halten. Dann kommt nicht nur die Mail an,
-sondern zusätzlich jeder Anhang als eigene Datei. Praktisch, wenn im ABAS die Rechnung als
+Beim Ziehen zusätzlich zu A die **Strg-Taste** gedrückt halten (Strg + A + linke Taste).
+Dann kommt nicht nur die Mail an, sondern zusätzlich jeder Anhang als eigene Datei. Praktisch, wenn im ABAS die Rechnung als
 PDF gebraucht wird und nicht nur die Mail drumherum.
 
 **4. Nur einen einzelnen Anhang ablegen**  
 Den Anhang direkt anklicken – im Lesebereich oder in der geöffneten Mail – und von dort mit
-der rechten Maustaste ins ABAS ziehen. Dann kommt genau diese eine Datei an, ohne die Mail
-drumherum.
+A + linker Maustaste ins ABAS ziehen. Das klappt auch aus Outlooks Anhangvorschau heraus.
+Dann kommt genau diese eine Datei an, ohne die Mail drumherum.
 
 Kontakte, Termine und Aufgaben lassen sich genauso ziehen, siehe
 [Unterstützte Elemente](#unterstützte-elemente).
 
-Innerhalb von Outlook ändert sich nichts: Eine Mail mit der **linken** Maustaste auf einen
-anderen Ordner gezogen wird von Outlook selbst verschoben (siehe
+Innerhalb von Outlook ändert sich nichts: Eine Mail **ohne A** mit der linken Maustaste auf
+einen anderen Ordner gezogen wird von Outlook selbst verschoben (siehe
 [Verschieben innerhalb Outlook](#verschieben-innerhalb-outlook-ab-v160-wieder-outlook-selbst)).
-Ein **Rechtsklick ohne Ziehen** öffnet wie gewohnt das Kontextmenü.
+Die rechte Maustaste gehört wieder komplett Outlook (Kontextmenü). Ein A, das ohne Ziehen
+getippt wird (z. B. **Strg+A** = alles markieren), wird an Outlook durchgereicht.
 
 Das Add-in hat **keine Oberfläche** – kein Button, kein Symbol im Menüband. Es arbeitet
-unsichtbar mit und reagiert nur auf das Ziehen mit der rechten Maustaste.
+unsichtbar mit und reagiert nur auf das Ziehen mit gehaltener Taste A.
 
 ---
 
@@ -52,8 +55,8 @@ unsichtbar mit und reagiert nur auf das Ziehen mit der rechten Maustaste.
 Outlook (Selektion)
       │
       ▼
-  Drag mit der RECHTEN Maustaste erkannt (thread-lokaler WH_MOUSE-Hook,
-  WM_RBUTTONDOWN/-UP; die linke Taste wird nicht angefasst)
+  Drag mit LINKER Maustaste + gehaltener Taste A erkannt (thread-lokaler
+  WH_MOUSE-Hook; ohne A wird nichts angefasst)
       │
       ▼
   Element als Datei extrahiert (temp, benutzerspezifisch)
@@ -62,11 +65,11 @@ Outlook (Selektion)
   Standard Windows CF_HDROP DataObject erstellt
       │
       ▼
-  OLE DoDragDrop() mit eigenem QueryContinueDrag an der rechten Taste
+  OLE DoDragDrop() (Drop beim Loslassen der linken Taste)
   → ABAS empfängt echte Dateipfade
       │
       ▼
-  Temp-Dateien nach 30s sicher gelöscht
+  Temp-Dateien dieses Drags nach 2 min sicher gelöscht
 ```
 
 **Kein globales API-Hooking, keine DLL-Injection** – im Gegensatz zu OutlookFileDrag
@@ -174,26 +177,27 @@ msiexec.exe /i AbasOutlookAddin.msi /qn
 
 1. Outlook öffnen
 2. E-Mail oder Element in der Liste anklicken (linke Taste, wie immer)
-3. Mit der **rechten Maustaste** darauf drücken, gedrückt halten und losziehen
+3. Taste **A** gedrückt halten, mit der **linken Maustaste** auf die Mail drücken und losziehen.
+   Sobald gezogen wird, darf A losgelassen werden.
 4. Standardmäßig wird die E-Mail als **`.msg`** abgelegt (die Anhänge sind darin enthalten).
-5. Zum **zusätzlichen** Ablegen aller Anhänge als separate Dateien: beim Losziehen die
-   **Strg-Taste** gedrückt halten (passend zur Windows-Konvention „Strg+Ziehen = Kopieren").
+5. Zum **zusätzlichen** Ablegen aller Anhänge als separate Dateien: beim Losziehen zusätzlich
+   die **Strg-Taste** gedrückt halten (Strg + A + linke Taste).
    Es wird dann `.msg` **+** alle Anhänge abgelegt. Signatur-Logos und andere im Text
    eingebettete Bilder werden dabei **nicht** mit abgelegt (ab v1.4.0).
 6. In das ABAS-Fenster ziehen und loslassen ✓
 
-> Wird die rechte Maustaste nur **geklickt**, ohne den Zeiger zu bewegen, passiert nichts
-> Besonderes – Outlook öffnet sein Kontextmenü. Das Add-in wird erst aktiv, wenn bei
-> gedrückter rechter Taste die Ziehen-Schwelle von Windows überschritten wird.
+> Ohne A passiert beim Ziehen mit der linken Taste nichts Besonderes – Outlook verschiebt wie
+> gewohnt. Ein A, das ohne Ziehen getippt wird, reicht das Add-in unverändert an Outlook
+> weiter, **Strg+A** (alles markieren) funktioniert also wie immer.
 
 ### Anhänge direkt ins DMS ziehen (ab v1.4.0)
 
 Ein **einzelner Anhang** lässt sich jetzt direkt aus der E-Mail ins ABAS ziehen – ohne Umweg
 über die `.msg`:
 
-1. Anhang im **Lesebereich** oder in der **geöffneten E-Mail** anklicken (Mehrfachauswahl mit
-   Strg/Shift möglich)
-2. Von dort aus mit der **rechten Maustaste** ins ABAS-Fenster ziehen ✓
+1. Anhang im **Lesebereich**, in Outlooks **Anhangvorschau** oder in der **geöffneten E-Mail**
+   anklicken (Mehrfachauswahl mit Strg/Shift möglich)
+2. A gedrückt halten und von dort mit der **linken Maustaste** ins ABAS-Fenster ziehen ✓
 
 Hintergrund: Outlooks eigener Anhang-Drag liefert *virtuelle* Dateien
 (`FileGroupDescriptor`/`FileContents`). Der ABAS-Client nimmt aber nur echte Dateipfade
@@ -231,12 +235,49 @@ unterscheiden lassen. Lehnt das Add-in ab, macht Outlook wie gewohnt seinen eige
 Log steht eine Zeile `Anhang-Drag NICHT gestartet: …`.
 
 Zusätzlich startet ein Drag jetzt nur noch, wenn die **Maustaste wirklich gedrückt** ist. Der
-thread-lokale Hook verpasst gelegentlich ein `WM_RBUTTONUP`; danach löste die nächste
+thread-lokale Hook verpasst gelegentlich das Loslassen der Maustaste; danach löste die nächste
 Mausbewegung einen „Phantom-Drag" mit der gesamten aktuellen Auswahl aus.
+
+### Was v1.7.0 behebt
+
+Gemeldet: Das Ziehen mit der rechten Maustaste (v1.6.0) ist instabil, „manchmal geht es,
+manchmal nicht", und ein Anhang lässt sich aus der Outlook-Vorschau nicht verschieben. Am
+echten Outlook mit Maus-Automation und Massentests (1, 5 und 32 Mails pro Drag) nachgestellt,
+vier Ursachen:
+
+1. **Der erste Klick nach jedem Drag ging verloren.** Outlook sieht das Drücken der Maustaste,
+   das Loslassen schluckt aber die Drag-Schleife von Windows. Die Nachrichtenliste wartet dann
+   weiter auf das Ende ihrer Klick-Geste und verbraucht dafür den nächsten Klick – er bewirkt
+   nichts. Im Test 6 von 6 Mal, und zwar bei rechter **und** linker Taste. Ab v1.7.0 reicht
+   das Add-in Outlook das Loslassen nach dem Drop nach (an der Drop-Position, also ohne die
+   Auswahl zu ändern). Danach wirkte der nächste Klick 10 von 10 Mal.
+2. **Rechte Taste auf einem Anhang öffnet sofort Outlooks Kontextmenü** – schon beim Drücken,
+   nicht erst beim Loslassen. Ein Anhang-Drag mit rechts landete deshalb nie im Ziel (3 von 3
+   ohne Ankunft). Mit A + linker Taste kommt der Anhang an, auch aus der Anhangvorschau.
+   Neu: Der Anhang muss vorher nicht mehr angeklickt werden. Outlook markiert eine
+   Anhang-Kachel erst beim Loslassen; ist beim Ziehen nichts markiert, sucht das Add-in den
+   Anhang über den Namen der Kachel unter dem Zeiger.
+3. **Ein Rechts-Drop ist für das Ziel ein Sonderfall.** Windows-Ziele zeigen dabei oft erst
+   ein Menü („Hierher kopieren / Abbrechen") – im Test passierte genau das beim Fallenlassen
+   über einem Explorer-Fenster. Ein Links-Drop ist der Normalfall, den jedes Ziel gleich
+   behandelt.
+4. **Bei zügigem Ziehen kamen Pfade auf schon gelöschte Dateien an** – unabhängig von der
+   Maustaste. Jeder Drag startete einen 30-Sekunden-Timer, der dann *alle* Temp-Dateien der
+   Sitzung löschte, also auch die eines späteren Drags. Beispiel aus dem Test: Drag um
+   11:31:43, Timer um 11:32:13, der nächste Drop um 11:32:15 enthielt 32 Pfade auf nicht mehr
+   vorhandene Dateien. In den Massentests vor dem Fix traf das rund jeden sechsten Drop. Ab
+   v1.7.0 räumt jeder Drag nur seine eigenen Dateien auf, und zwar erst nach 2 Minuten, damit
+   ABAS auch viele Dateien in Ruhe einlesen kann.
+
+Die Taste A wird in der Nachrichtenliste zurückgehalten, solange sie gedrückt ist, damit sie
+dort keine Tastatursuche auslöst. Kommt kein Ziehen, reicht das Add-in sie beim Loslassen
+unverändert nach – mit den Zusatztasten, die beim Drücken gehalten waren. **Strg+A** markiert
+also weiterhin alles, auch wenn Strg und A fast gleichzeitig losgelassen werden. Alt+A sowie
+A in Lesebereich, Suchfeld und Verfassen-Fenster werden nie angefasst.
 
 ### Verschieben innerhalb Outlook (ab v1.6.0 wieder Outlook selbst)
 
-**Das Add-in fasst das Verschieben nicht mehr an.** Wer eine Mail mit der **linken**
+**Das Add-in fasst das Verschieben nicht mehr an.** Wer eine Mail **ohne A** mit der linken
 Maustaste auf einen anderen Ordner zieht, löst Outlooks eigenes Verschieben aus – genau
 wie ohne Add-in, ohne Umweg über eine `.msg` und ohne Verzögerung.
 
@@ -257,7 +298,7 @@ das Original musste anschließend entfernt werden. Das brachte zwei Fehlerbilder
 der Registry-Schlüssel `Software\ABAS Outlook Addin`, den das Add-in nicht mehr liest.
 
 > **Hinweis:** Das Add-in hat **keine sichtbare Oberfläche** (kein Menüband-Button, kein Symbol).
-> Es arbeitet unsichtbar im Hintergrund und reagiert nur auf das Ziehen mit der **rechten** Maustaste.
+> Es arbeitet unsichtbar im Hintergrund und reagiert nur auf das Ziehen mit gehaltener Taste **A**.
 
 ---
 
@@ -269,12 +310,12 @@ Da es keine sichtbare UI gibt, lässt sich der Status so kontrollieren:
    **COM-Add-Ins** auswählen → *Gehe zu…*. Der Eintrag **„ABAS Drag & Drop"** muss
    **angehakt** sein. Steht er unter *Deaktivierte Anwendungs-Add-Ins*, wieder aktivieren.
 2. **Log-Datei** (sicherster Nachweis): `%LOCALAPPDATA%\AbasOutlookAddin\Logs\addin_JJJJMMTT.log`.
-   Beim Start steht dort `ABAS Outlook Add-in erfolgreich geladen (Ziehen mit der RECHTEN
-   Maustaste; die linke bleibt bei Outlook).` und
+   Beim Start steht dort `ABAS Outlook Add-in erfolgreich geladen (Ziehen mit LINKER
+   Maustaste + gehaltener Taste A; ohne A bleibt alles bei Outlook).` und
    `Maus-Ueberwachung installiert`. Bei einem Drag erscheint `Drag gestartet mit N Element(e)`,
    beim Ziehen eines Anhangs `Anhang-Drag gestartet mit N Anhang/Anhaengen`.
 3. **Funktionstest ohne ABAS:** `Test\AbasDropTest.exe` starten (akzeptiert nur echte
-   Dateipfade/CF_HDROP) und eine E-Mail mit der rechten Maustaste hineinziehen – erscheint
+   Dateipfade/CF_HDROP) und eine E-Mail mit A + linker Maustaste hineinziehen – erscheint
    der Dateipfad, funktioniert alles.
 
 ---
@@ -307,13 +348,13 @@ Schutzmaßnahmen:
 | TOCTOU / Symlinks | `ValidateTempFilePath` prüft kanonischen Pfad + blockiert Reparse-Points; erneute Prüfung vor dem Löschen |
 | Datenisolation | Temp-Verzeichnis mit restriktiver ACL (nur aktueller Benutzer), Crash-Recovery-Cleanup |
 | Log-Injection | `SanitizeLogMessage` entfernt Steuerzeichen/Newlines, begrenzt Länge |
-| Ressourcen | Temp-Limit (200) + verzögertes Cleanup (30 s) nach jedem Drag |
+| Ressourcen | Temp-Limit (200) + verzögertes Cleanup (2 min, je Drag nur die eigenen Dateien) |
 | Hooking | Thread-**lokaler** `WH_MOUSE`-Hook (kein globaler Hook, keine Injection), sauberes `UnhookWindowsHookEx` beim Entladen |
 
 **Empfehlungen (niedrige Priorität):**
 - **Code-Signing:** DLL **und** `Setup.exe` mit einem Zertifikat signieren → keine SmartScreen-/AV-Warnungen, Manipulationsschutz.
 - **Strong-Name-Pinning:** `VerifyAssemblyIntegrity` prüft nur, *dass* ein Strong Name vorhanden ist, nicht *welcher*. Optional den erwarteten Public-Key-Token fest hinterlegen (bindet die DLL an einen festen Signaturschlüssel).
-- **Hinweis Datenschutz:** E-Mail-Inhalte liegen für max. 30 s als Datei im (ACL-geschützten) Temp-Verzeichnis.
+- **Hinweis Datenschutz:** E-Mail-Inhalte liegen nach dem Drop rund 2 min als Datei im (ACL-geschützten) Temp-Verzeichnis (ab v1.7.0, vorher 30 s – siehe „Was v1.7.0 behebt", Punkt 4).
 
 ---
 

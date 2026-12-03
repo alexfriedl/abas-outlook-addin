@@ -492,32 +492,81 @@ namespace AbasOutlookAddin
         }
 
         /// <summary>
-        /// Bereinigt Temp-Dateien nach dem Drop (verzögert, um ABAS Zeit zum Lesen zu geben).
-        /// Cleanup erfolgt IMMER, auch bei abgebrochenen Drags (#8).
+        /// Wie lange die Dateien eines Drags nach dem Drop liegen bleiben, damit ABAS sie in
+        /// Ruhe einlesen kann – auch bei vielen Dateien auf einmal.
+        /// </summary>
+        private const int CleanupDelayMs = 120000;
+
+        /// <summary>
+        /// Juenger als das wird ein Drag auch beim Erreichen von <see cref="MaxTempFiles"/> nicht
+        /// vorzeitig aufgeraeumt.
+        /// </summary>
+        private static readonly TimeSpan MinRetention = TimeSpan.FromSeconds(30);
+
+        /// <summary>Abgeschlossene Drags, deren Dateien noch auf das Aufraeumen warten.</summary>
+        private sealed class TempBatch
+        {
+            public DateTime DroppedAt;
+            public List<string> Files;
+        }
+
+        private readonly List<TempBatch> _pendingBatches = new List<TempBatch>();
+
+        /// <summary>
+        /// Bereinigt die Temp-Dateien DIESES Drags nach dem Drop (verzögert, um ABAS Zeit zum
+        /// Lesen zu geben). Cleanup erfolgt IMMER, auch bei abgebrochenen Drags (#8).
+        ///
+        /// Bis v1.6.0 loeschte jeder Timer ALLE Temp-Dateien der Sitzung – also auch die eines
+        /// spaeteren Drags. Wer zuegig hintereinander zog (Massenablage), bekam deshalb immer
+        /// wieder Drops, deren Dateien schon geloescht waren, bevor ABAS sie lesen konnte. Im
+        /// Test real beobachtet: ein Drag um 11:31:43, sein Timer um 11:32:13, der naechste
+        /// Drop um 11:32:15 lieferte 32 Pfade auf nicht mehr vorhandene Dateien. Ab v1.7.0
+        /// gehoert jede Datei genau einem Drag und wird nur mit diesem aufgeraeumt.
         /// </summary>
         public void ScheduleCleanup()
         {
+            var batch = new TempBatch { DroppedAt = DateTime.Now };
+            lock (_tempLock)
+            {
+                batch.Files = new List<string>(_tempFiles);
+                _tempFiles.Clear();
+                if (batch.Files.Count == 0) return;
+                _pendingBatches.Add(batch);
+            }
+
             // Loeschen von Dateien braucht kein Outlook-COM -> darf im Hintergrund laufen.
             System.Threading.Timer timer = null;
             timer = new System.Threading.Timer(_ =>
             {
                 try { timer.Dispose(); } catch { }
-                try { CleanupTempFiles(); }
+                try { DeleteBatch(batch); }
                 catch (System.Exception ex) { Logger.LogError("Temp-Bereinigung fehlgeschlagen", ex); }
-            }, null, 30000, System.Threading.Timeout.Infinite);
+            }, null, CleanupDelayMs, System.Threading.Timeout.Infinite);
         }
 
         /// <summary>
-        /// Sofortiges Cleanup wenn zu viele Temp-Dateien existieren (#8).
+        /// Begrenzt das Temp-Wachstum (#8): Liegen zu viele Dateien herum, werden abgeschlossene
+        /// Drags vorzeitig aufgeraeumt – aber nur die, deren Drop mindestens
+        /// <see cref="MinRetention"/> her ist. Dateien, die ABAS womoeglich gerade einliest,
+        /// bleiben unangetastet.
         /// </summary>
         private void EnforceTempLimit()
         {
-            int count; lock (_tempLock) { count = _tempFiles.Count; }
-            if (count >= MaxTempFiles)
+            List<TempBatch> due = new List<TempBatch>();
+            lock (_tempLock)
             {
-                Logger.Log($"Temp-Limit ({MaxTempFiles}) erreicht, erzwinge Cleanup");
-                CleanupTempFiles();
+                int count = _tempFiles.Count;
+                foreach (var b in _pendingBatches) count += b.Files.Count;
+                if (count < MaxTempFiles) return;
+
+                DateTime limit = DateTime.Now - MinRetention;
+                foreach (var b in _pendingBatches)
+                    if (b.DroppedAt <= limit) due.Add(b);
             }
+
+            if (due.Count == 0) return;
+            Logger.Log($"Temp-Limit ({MaxTempFiles}) erreicht, raeume {due.Count} aeltere Drag(s) vorzeitig auf");
+            foreach (var b in due) DeleteBatch(b);
         }
 
         private void AddTempFile(string path)
@@ -525,6 +574,17 @@ namespace AbasOutlookAddin
             lock (_tempLock) { _tempFiles.Add(path); }
         }
 
+        private void DeleteBatch(TempBatch batch)
+        {
+            lock (_tempLock)
+            {
+                // Schon aufgeraeumt (Limit oder Dispose)? Dann nichts mehr tun.
+                if (!_pendingBatches.Remove(batch)) return;
+            }
+            DeleteFiles(batch.Files);
+        }
+
+        /// <summary>Raeumt ALLES auf (nur beim Entladen des Add-ins).</summary>
         private void CleanupTempFiles()
         {
             List<string> files;
@@ -532,8 +592,14 @@ namespace AbasOutlookAddin
             {
                 files = new List<string>(_tempFiles);
                 _tempFiles.Clear();
+                foreach (var b in _pendingBatches) files.AddRange(b.Files);
+                _pendingBatches.Clear();
             }
+            DeleteFiles(files);
+        }
 
+        private void DeleteFiles(List<string> files)
+        {
             foreach (var file in files)
             {
                 try

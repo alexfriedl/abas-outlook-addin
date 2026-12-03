@@ -67,6 +67,224 @@ namespace AbasOutlookAddin
     }
 
     /// <summary>
+    /// Haelt die Taste A von Outlooks Nachrichtenliste fern, solange sie als Zieh-Taste
+    /// gedrueckt sein koennte (thread-lokaler WH_KEYBOARD-Hook, wie der Maus-Hook).
+    ///
+    /// Warum: A wird gedrueckt, BEVOR die Maustaste gedrueckt wird. In der Liste wuerde
+    /// Outlook das als Eingabe werten – Strg+A markiert alle Mails, ein einzelnes A springt
+    /// je nach Ansicht zum naechsten passenden Eintrag. Der Anwender zoege dann eine andere
+    /// Auswahl als die, die er markiert hat.
+    ///
+    /// Deshalb wird A in der Liste zurueckgehalten. Kommt waehrend des Haltens kein
+    /// A-Klick, war A eine ganz normale Eingabe (z. B. Strg+A): Sie wird beim Loslassen
+    /// unveraendert an Outlook nachgereicht. Ausserhalb der Liste (Lesebereich, Suchfeld,
+    /// Verfassen) wird A nie angefasst.
+    /// </summary>
+    internal sealed class TriggerKeyFilter : IDisposable
+    {
+        private const int WH_KEYBOARD = 2;
+        private const int HC_ACTION = 0;
+        private const int WM_KEYDOWN = 0x0100;
+        private const int WM_KEYUP = 0x0101;
+
+        // Kennung fuer nachgereichte Tastendruecke (dwExtraInfo von SendInput). Daran erkennt
+        // der Hook seine eigenen Eingaben (GetMessageExtraInfo) und laesst sie durch.
+        private static readonly IntPtr ReplayMarker = (IntPtr)0x41424153; // "ABAS"
+
+        [StructLayout(LayoutKind.Sequential)]
+        private struct KEYBDINPUT
+        {
+            public ushort wVk;
+            public ushort wScan;
+            public uint dwFlags;
+            public uint time;
+            public IntPtr dwExtraInfo;
+        }
+
+        // INPUT mit Platz fuer die groesste Union-Variante (MOUSEINPUT), damit cbSize stimmt.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct INPUT
+        {
+            public uint type;
+            public KEYBDINPUT ki;
+            public uint padding1;
+            public uint padding2;
+        }
+
+        private const uint INPUT_KEYBOARD = 1;
+        private const uint KEYEVENTF_KEYUP = 0x0002;
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetMessageExtraInfo();
+
+        private delegate IntPtr HookProc(int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        private static extern IntPtr SetWindowsHookEx(int idHook, HookProc lpfn, IntPtr hMod, uint dwThreadId);
+
+        [DllImport("user32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool UnhookWindowsHookEx(IntPtr hhk);
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr CallNextHookEx(IntPtr hhk, int nCode, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("kernel32.dll")]
+        private static extern uint GetCurrentThreadId();
+
+        [DllImport("user32.dll")]
+        private static extern IntPtr GetFocus();
+
+        private readonly Func<IntPtr, bool> _isMessageList;
+        private readonly HookProc _proc;   // Feld -> verhindert GC des Delegates
+        private IntPtr _hookId = IntPtr.Zero;
+
+        private bool _holding;          // A ist gedrueckt und wird zurueckgehalten
+        private bool _usedForDrag;      // waehrend des Haltens kam ein A-Klick
+        private int _replayPending;     // noch durchzulassende, selbst nachgereichte A-Nachrichten
+        private bool _ctrlAtPress;      // Strg war beim Druecken von A gehalten
+        private bool _shiftAtPress;     // Shift war beim Druecken von A gehalten
+
+        private const int VK_SHIFT = 0x10;
+        private const int VK_CONTROL = 0x11;
+
+        [DllImport("user32.dll")]
+        private static extern short GetKeyState(int nVirtKey);
+
+        [DllImport("user32.dll")]
+        private static extern short GetAsyncKeyState(int vKey);
+
+        public TriggerKeyFilter(Func<IntPtr, bool> isMessageList)
+        {
+            _isMessageList = isMessageList;
+            _proc = HookCallback;
+        }
+
+        public void Install()
+        {
+            _hookId = SetWindowsHookEx(WH_KEYBOARD, _proc, IntPtr.Zero, GetCurrentThreadId());
+            if (_hookId == IntPtr.Zero)
+                throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
+                    "SetWindowsHookEx (WH_KEYBOARD) fehlgeschlagen.");
+        }
+
+        /// <summary>Vom Maus-Hook: Die linke Taste wurde mit gehaltenem A gedrueckt.</summary>
+        public void NotifyDragGesture()
+        {
+            if (_holding) _usedForDrag = true;
+        }
+
+        private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
+        {
+            // nCode == HC_NOREMOVE (3): Outlook schaut nur nach, ohne die Nachricht abzuholen.
+            // Auch dann muss A verborgen bleiben, sonst reagiert die Liste darauf.
+            if (nCode >= 0 && wParam.ToInt64() == MouseDragWatcher.VK_TRIGGER)
+            {
+                long flags = lParam.ToInt64();
+                // Selbst nachgereichte Tastendruecke durchlassen. Erkannt an der Kennung – die
+                // ist beim blossen Ansehen (HC_NOREMOVE) aber nicht immer gesetzt (im Test
+                // beobachtet), deshalb zusaetzlich ein Zaehler: Nach einem Nachreichen gehoeren
+                // die naechsten zwei abgeholten A-Nachrichten (Druecken + Loslassen) uns.
+                bool ownReplay = GetMessageExtraInfo() == ReplayMarker;
+                if (ownReplay || _replayPending > 0)
+                {
+                    if (nCode == HC_ACTION && _replayPending > 0) _replayPending--;
+                    return CallNextHookEx(_hookId, nCode, wParam, lParam);
+                }
+
+                bool isUp = (flags & (1L << 31)) != 0;
+
+                // Zustand schon beim ERSTEN Sehen der Nachricht umschalten, egal ob Outlook
+                // sie nur ansieht (HC_NOREMOVE) oder abholt (HC_ACTION): Wird sie beim Ansehen
+                // verschluckt, verwirft Windows sie – ein HC_ACTION kommt dann nie (im Test so
+                // beobachtet; Strg+A wurde dadurch nie nachgereicht).
+                if (!isUp)
+                {
+                    if (_holding)
+                        return (IntPtr)1;           // Auto-Wiederholung, solange A gehalten wird
+
+                    // Alt+A ist ein Menue-Kuerzel und nie eine Zieh-Geste -> nicht anfassen.
+                    bool altDown = (flags & (1L << 29)) != 0;
+                    if (!altDown && _isMessageList(GetFocus()))
+                    {
+                        _holding = true;
+                        _usedForDrag = false;
+                        // Zusatztasten im Moment des Drueckens merken (GetKeyState ist mit
+                        // dieser Nachricht synchron). Wird Strg beim schnellen Strg+A fast
+                        // gleichzeitig mit A losgelassen, kaeme ein spaeter nachgereichtes A
+                        // sonst ohne Strg an – "alles markieren" fiele aus (im Test so passiert).
+                        _ctrlAtPress = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+                        _shiftAtPress = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+                        return (IntPtr)1;
+                    }
+                }
+                else if (_holding)
+                {
+                    _holding = false;
+                    if (!_usedForDrag)
+                        Replay();
+                    _usedForDrag = false;
+                    return (IntPtr)1;
+                }
+            }
+            return CallNextHookEx(_hookId, nCode, wParam, lParam);
+        }
+
+        /// <summary>
+        /// A war kein Zieh-Vorgang -> den zurueckgehaltenen Tastendruck als echte Tastatur-
+        /// eingabe nachreichen. Strg/Shift sind beim Loslassen von A ueblicherweise noch
+        /// gedrueckt, Outlook sieht also z. B. ein vollstaendiges Strg+A.
+        ///
+        /// Bewusst SendInput statt PostMessage: Ein nachgeschobenes WM_KEYDOWN wertet Outlook
+        /// nicht als Tastenkuerzel aus – Strg+A markierte damit im Test nichts.
+        /// </summary>
+        private void Replay()
+        {
+            // Zusatztasten, die beim Druecken von A gehalten wurden, inzwischen aber schon
+            // losgelassen sind, kurz mit-druecken – so kommt die urspruengliche Kombination an.
+            var modifiers = new System.Collections.Generic.List<ushort>();
+            if (_ctrlAtPress && (GetAsyncKeyState(VK_CONTROL) & 0x8000) == 0) modifiers.Add(VK_CONTROL);
+            if (_shiftAtPress && (GetAsyncKeyState(VK_SHIFT) & 0x8000) == 0) modifiers.Add(VK_SHIFT);
+
+            var list = new System.Collections.Generic.List<INPUT>();
+            foreach (var m in modifiers) list.Add(Key(m, false));
+            list.Add(Key((ushort)MouseDragWatcher.VK_TRIGGER, false));
+            list.Add(Key((ushort)MouseDragWatcher.VK_TRIGGER, true));
+            for (int i = modifiers.Count - 1; i >= 0; i--) list.Add(Key(modifiers[i], true));
+
+            _replayPending = 2;
+            var inputs = list.ToArray();
+            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            if (sent != inputs.Length)
+            {
+                _replayPending = 0;
+                Logger.Log($"Taste A konnte nicht nachgereicht werden (SendInput={sent}, Fehler {Marshal.GetLastWin32Error()}).");
+            }
+        }
+
+        private static INPUT Key(ushort vk, bool up)
+        {
+            var input = new INPUT { type = INPUT_KEYBOARD };
+            input.ki.wVk = vk;
+            input.ki.dwFlags = up ? KEYEVENTF_KEYUP : 0;
+            input.ki.dwExtraInfo = ReplayMarker;
+            return input;
+        }
+
+        public void Dispose()
+        {
+            if (_hookId != IntPtr.Zero)
+            {
+                UnhookWindowsHookEx(_hookId);
+                _hookId = IntPtr.Zero;
+            }
+        }
+    }
+
+    /// <summary>
     /// Erkennt einen Maus-Drag über einen THREAD-LOKALEN WH_MOUSE-Hook auf
     /// Outlooks UI-Thread. Kein globaler System-Hook, keine DLL-Injection –
     /// der Hook gilt ausschließlich für den aktuellen (Outlook-)Thread und
@@ -79,11 +297,19 @@ namespace AbasOutlookAddin
         private const int HC_ACTION = 0;
         private const int WM_MOUSEMOVE = 0x0200;
 
-        // Ab v1.6.0 haengt das Add-in an der RECHTEN Maustaste. Die linke bleibt komplett
-        // bei Outlook: Verschieben, Text markieren und Outlooks eigener Anhang-Drag laufen
-        // damit wieder unveraendert und ohne jede Verzoegerung.
-        private const int WM_RBUTTONDOWN = 0x0204;
-        private const int WM_RBUTTONUP = 0x0205;
+        // Ab v1.7.0: LINKE Maustaste + gedrueckt gehaltene Taste A. Ohne A bleibt die linke
+        // Taste komplett bei Outlook (Verschieben, Text markieren, Outlooks Anhang-Drag).
+        //
+        // v1.6.0 hing an der RECHTEN Taste. Das war beim Kunden "mal geht es, mal nicht":
+        // Ein Rechts-Drop ist in Windows ein eigener Vorgang. Ziele zeigen dabei oft erst
+        // ein Menue ("Hierher kopieren / Abbrechen") oder werten den Drop anders aus, und
+        // Outlook selbst wertet den Rechtsklick als Kontextmenue-Klick. Ein Links-Drop ist
+        // der Normalfall, den jedes Ziel (auch ABAS) gleich behandelt.
+        private const int WM_LBUTTONDOWN = 0x0201;
+        private const int WM_LBUTTONUP = 0x0202;
+
+        /// <summary>Taste, die beim Ziehen gehalten werden muss (A).</summary>
+        internal const int VK_TRIGGER = 0x41;
 
         [StructLayout(LayoutKind.Sequential)]
         private struct POINT { public int x; public int y; }
@@ -250,8 +476,10 @@ namespace AbasOutlookAddin
         private POINT _downPoint;
         private IntPtr _downHwnd;      // Fenster, über dem die Maustaste gedrückt wurde
         private bool _dragInProgress; // Reentrancy-Schutz (#6)
-        private bool _suppressNextRButtonUp; // siehe HookCallback: Kontextmenue nach Drag unterdruecken
         private bool _disposed;
+
+        // Haelt die Taste A von der Nachrichtenliste fern (siehe TriggerKeyFilter).
+        private TriggerKeyFilter _keyboard;
 
         // Beim Mausklick gesicherte Anhang-Auswahl (siehe WM_LBUTTONDOWN).
         private System.Collections.Generic.List<Attachment> _capturedAttachments;
@@ -273,6 +501,19 @@ namespace AbasOutlookAddin
             if (_hookId == IntPtr.Zero)
                 throw new System.ComponentModel.Win32Exception(Marshal.GetLastWin32Error(),
                     "SetWindowsHookEx (WH_MOUSE) fehlgeschlagen.");
+
+            try
+            {
+                _keyboard = new TriggerKeyFilter(IsMessageList);
+                _keyboard.Install();
+            }
+            catch (System.Exception ex)
+            {
+                // Ohne Filter funktioniert das Ziehen trotzdem; nur kann A in der Liste
+                // dann Outlooks Tastatursuche ausloesen.
+                Logger.LogError("Tastatur-Filter fuer die Taste A nicht installiert", ex);
+                _keyboard = null;
+            }
         }
 
         private IntPtr HookCallback(int nCode, IntPtr wParam, IntPtr lParam)
@@ -281,32 +522,22 @@ namespace AbasOutlookAddin
             {
                 int msg = wParam.ToInt32();
 
-                // Nach einem Rechts-Drag ein NACHHAENGENDES WM_RBUTTONUP schlucken. Sonst bekommt
-                // Outlook ein Loslassen ohne vorheriges Druecken und oeffnet das Kontextmenue
-                // dort, wo der Drag geendet hat.
-                //
-                // Wichtig ist die Bedingung "ohne vorheriges Druecken": Die OLE-Drag-Schleife
-                // verarbeitet das Loslassen meist selbst, sodass nach dem Drag gar kein
-                // WM_RBUTTONUP mehr beim Hook ankommt. Wuerde das Flag einfach stehen bleiben,
-                // verschluckte es das Loslassen des NAECHSTEN, voellig normalen Rechtsklicks –
-                // der Anwender bekaeme dann kein Kontextmenue mehr (real im Pruefstand
-                // beobachtet). Deshalb raeumt jedes neue WM_RBUTTONDOWN das Flag weg.
-                if (msg == WM_RBUTTONUP && _suppressNextRButtonUp)
-                {
-                    _suppressNextRButtonUp = false;
-                    return (IntPtr)1;
-                }
-
-                if (msg == WM_RBUTTONDOWN || msg == WM_MOUSEMOVE || msg == WM_RBUTTONUP)
+                if (msg == WM_LBUTTONDOWN || msg == WM_MOUSEMOVE || msg == WM_LBUTTONUP)
                 {
                     var hs = (MOUSEHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MOUSEHOOKSTRUCT));
                     switch (msg)
                     {
-                        case WM_RBUTTONDOWN:
-                            // Neue Geste -> ein evtl. noch gesetztes Flag aus dem vorigen Drag
-                            // verfaellt hier, damit dieser Klick sein Kontextmenue bekommt.
-                            _suppressNextRButtonUp = false;
+                        case WM_LBUTTONDOWN:
+                            // Ohne gehaltenes A gehoert der Klick ganz Outlook – nichts merken,
+                            // nichts abfragen, keine Verzoegerung.
+                            if (!IsTriggerKeyDown())
+                            {
+                                _mouseDown = false;
+                                ReleaseCapturedAttachments();
+                                break;
+                            }
 
+                            _keyboard?.NotifyDragGesture();
                             _mouseDown = true;
                             _downPoint = hs.pt;
                             _downHwnd = hs.hwnd;   // Fenster unter dem Cursor merken
@@ -327,13 +558,13 @@ namespace AbasOutlookAddin
 
                                 // Ohne tatsaechlich gedrueckte Maustaste gibt es keinen Drag.
                                 // Der Hook sieht nur Nachrichten des Outlook-UI-Threads; geht ein
-                                // WM_RBUTTONUP anderswo verloren (modaler Dialog, fremdes Fenster),
+                                // WM_LBUTTONUP anderswo verloren (modaler Dialog, fremdes Fenster),
                                 // blieb _mouseDown bis v1.4.2 haengen. Die naechste Mausbewegung
                                 // startete dann einen "Phantom-Drag", der sofort dort fallen liess,
                                 // wo der Zeiger gerade stand – mit der GESAMTEN aktuellen Auswahl.
                                 if (!IsDragButtonPhysicallyDown())
                                 {
-                                    Logger.Log("Drag verworfen: Maustaste ist gar nicht gedrueckt (verlorenes WM_RBUTTONUP).");
+                                    Logger.Log("Drag verworfen: Maustaste ist gar nicht gedrueckt (verlorenes WM_LBUTTONUP).");
                                     break;
                                 }
 
@@ -347,7 +578,7 @@ namespace AbasOutlookAddin
                             }
                             break;
 
-                        case WM_RBUTTONUP:
+                        case WM_LBUTTONUP:
                             _mouseDown = false;
                             break;
                     }
@@ -367,16 +598,22 @@ namespace AbasOutlookAddin
         private const int VK_RBUTTON = 0x02;
 
         /// <summary>
-        /// Fragt den echten Zustand der Ziehen-Taste (ab v1.6.0 die RECHTE) ab – unabhaengig
-        /// davon, welche Nachrichten der Hook gesehen hat.
+        /// Fragt den echten Zustand der Ziehen-Taste (ab v1.7.0 wieder die LINKE) ab –
+        /// unabhaengig davon, welche Nachrichten der Hook gesehen hat.
         ///
-        /// Bei vertauschten Maustasten (Linkshaender) liefert Windows die logisch rechte Taste
-        /// als VK_LBUTTON, deshalb die Umkehrung.
+        /// GetAsyncKeyState arbeitet mit PHYSISCHEN Tasten. Bei vertauschten Maustasten
+        /// (Linkshaender) liegt die logisch linke Taste physisch rechts, deshalb die Umkehrung.
         /// </summary>
         private static bool IsDragButtonPhysicallyDown()
         {
-            int key = SystemInformation.MouseButtonsSwapped ? VK_LBUTTON : VK_RBUTTON;
+            int key = SystemInformation.MouseButtonsSwapped ? VK_RBUTTON : VK_LBUTTON;
             return (GetAsyncKeyState(key) & 0x8000) != 0;
+        }
+
+        /// <summary>Wird die Taste A gerade gehalten?</summary>
+        internal static bool IsTriggerKeyDown()
+        {
+            return (GetAsyncKeyState(VK_TRIGGER) & 0x8000) != 0;
         }
 
         private bool _textDragLogged;
@@ -398,32 +635,77 @@ namespace AbasOutlookAddin
         }
 
         /// <summary>
-        /// Fuehrt den OLE-Drag aus und haelt ihn an der RECHTEN Maustaste.
+        /// Fuehrt den OLE-Drag aus: weiterziehen solange die linke Taste haelt, fallen lassen
+        /// beim Loslassen, Esc bricht ab. Die Taste A muss waehrend des Ziehens NICHT mehr
+        /// gehalten werden – sie entscheidet nur beim Druecken der Maustaste.
         ///
-        /// Noetig, weil WinForms' eingebaute IDropSource-Implementierung nur die LINKE Taste
-        /// kennt: Sie meldet "fallen lassen", sobald kein linker Knopf mehr gedrueckt ist – bei
-        /// einem Rechts-Drag also sofort beim ersten Aufruf, noch bevor der Zeiger das Ziel
-        /// erreicht. Der eigene QueryContinueDrag-Handler ersetzt diese Entscheidung: weiter-
-        /// ziehen solange die Ziehen-Taste haelt, fallen lassen beim Loslassen, Esc bricht ab.
-        ///
-        /// Ausserdem wird hier gemerkt, dass das folgende WM_RBUTTONUP zu diesem Drag gehoert
-        /// und nicht als Kontextmenue-Klick durchgereicht werden darf (siehe HookCallback).
+        /// Bewusst ueber den physischen Tastenzustand statt ueber die vom Ziel gemeldeten
+        /// Tasten: Der Hook sieht nicht jede Maus-Nachricht (siehe IsDragButtonPhysicallyDown).
         /// </summary>
         private DragDropEffects PerformDrag(DataObject dragData)
         {
-            _suppressNextRButtonUp = true;
-            using (var dragSource = new Control())
+            IntPtr gestureWindow = _downHwnd;
+            try
             {
-                dragSource.QueryContinueDrag += (sender, e) =>
+                using (var dragSource = new Control())
                 {
-                    if (e.EscapePressed)
+                    dragSource.QueryContinueDrag += (sender, e) =>
                     {
-                        e.Action = DragAction.Cancel;
-                        return;
-                    }
-                    e.Action = IsDragButtonPhysicallyDown() ? DragAction.Continue : DragAction.Drop;
-                };
-                return dragSource.DoDragDrop(dragData, DragDropEffects.Copy);
+                        if (e.EscapePressed)
+                        {
+                            e.Action = DragAction.Cancel;
+                            return;
+                        }
+                        e.Action = IsDragButtonPhysicallyDown() ? DragAction.Continue : DragAction.Drop;
+                    };
+                    return dragSource.DoDragDrop(dragData, DragDropEffects.Copy);
+                }
+            }
+            finally
+            {
+                CompleteGestureInOutlook(gestureWindow);
+            }
+        }
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool ScreenToClient(IntPtr hWnd, ref POINT lpPoint);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool PostMessage(IntPtr hWnd, int msg, IntPtr wParam, IntPtr lParam);
+
+        [DllImport("user32.dll")]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool IsWindow(IntPtr hWnd);
+
+        /// <summary>
+        /// Reicht dem Outlook-Fenster, in dem die Geste begann, das Loslassen der Maustaste nach.
+        ///
+        /// Outlook hat das Druecken der Taste gesehen, das Loslassen aber nie: Das verarbeitet
+        /// die OLE-Drag-Schleife selbst. Die Nachrichtenliste wartet danach weiter auf das Ende
+        /// ihrer Klick-Geste und wertet den NAECHSTEN Klick als dieses Ende – der Klick bewirkt
+        /// nichts. Im Test bei jedem einzelnen Drag reproduzierbar (rechte Taste in v1.6.0
+        /// genauso wie linke Taste), fuer den Anwender sah das aus wie "mal reagiert Outlook,
+        /// mal nicht".
+        ///
+        /// Die Position ist bewusst die AKTUELLE (= Drop-Ort, meist im ABAS-Fenster, also
+        /// ausserhalb der Liste): Ein Loslassen dort aendert die Auswahl nicht, beendet aber
+        /// Outlooks Geste.
+        /// </summary>
+        private static void CompleteGestureInOutlook(IntPtr window)
+        {
+            try
+            {
+                if (window == IntPtr.Zero || !IsWindow(window)) return;
+                POINT pt = CursorPoint();
+                ScreenToClient(window, ref pt);
+                var lParam = (IntPtr)(((pt.y & 0xFFFF) << 16) | (pt.x & 0xFFFF));
+                PostMessage(window, WM_LBUTTONUP, IntPtr.Zero, lParam);
+            }
+            catch (System.Exception ex)
+            {
+                Logger.LogError("Loslassen der Maustaste konnte nicht nachgereicht werden", ex);
             }
         }
 
@@ -522,6 +804,21 @@ namespace AbasOutlookAddin
                 source = liveSource;
             }
 
+            // Rueckfall (v1.7.0): Anhang direkt gegriffen, ohne ihn vorher anzuklicken. Outlook
+            // markiert eine Anhang-Kachel erst beim Loslassen (= Klick), beim Ziehen meldet es
+            // deshalb gar keine Auswahl. Dann den Anhang ueber den Namen der Kachel unter dem
+            // Zeiger in der angezeigten Mail suchen.
+            System.Collections.Generic.List<Attachment> underPointer = null;
+            if (attachments == null || attachments.Count == 0)
+            {
+                underPointer = FindAttachmentUnderPointer(out string pointerSource);
+                if (underPointer != null && underPointer.Count > 0)
+                {
+                    attachments = underPointer;
+                    source = pointerSource + ", Anhang unter dem Zeiger";
+                }
+            }
+
             try
             {
                 if (attachments == null || attachments.Count == 0)
@@ -541,8 +838,9 @@ namespace AbasOutlookAddin
                 // nicht markiert, stattdessen haengt der Anhang an der anderen Mail". Ein echter
                 // Anhang-Drag beginnt mit wenigen Pixeln Bewegung und steht dabei noch auf dem
                 // Anhang.
+                // (Beim Rueckfall "Anhang unter dem Zeiger" ist das schon am Klickpunkt geprueft.)
                 var overNow = GetAccessibleNamesAt(CursorPoint());
-                if (!PointerIsOnAttachment(overNow, attachments))
+                if (!ReferenceEquals(attachments, underPointer) && !PointerIsOnAttachment(overNow, attachments))
                 {
                     LogTextDragOnce(overNow, attachments.Count);
                     return;
@@ -588,7 +886,82 @@ namespace AbasOutlookAddin
                 ReleaseAttachments(captured);
                 if (!ReferenceEquals(live, captured))
                     ReleaseAttachments(live);
+                ReleaseAttachments(underPointer);
                 _dragInProgress = false;
+            }
+        }
+
+        /// <summary>
+        /// Sucht den Anhang, dessen Kachel am Klickpunkt liegt, in der gerade angezeigten Mail
+        /// (Lesebereich bzw. geoeffnete Mail – je nachdem, wo der Klick begann).
+        ///
+        /// Erkannt wird die Kachel am Namen, den die Barrierefreiheits-Schnittstelle meldet
+        /// (z. B. "Rechnung.pdf 173 bytes 1 of 3 attachments"). Passen mehrere Dateinamen
+        /// (z. B. "a.pdf" und "aa.pdf"), gewinnt der laengste – das ist der vollstaendige Name.
+        /// Findet sich nichts Eindeutiges, bleibt es beim bisherigen Verhalten (kein Drag).
+        /// </summary>
+        private System.Collections.Generic.List<Attachment> FindAttachmentUnderPointer(out string source)
+        {
+            source = null;
+            var names = GetAccessibleNamesAt(_downPoint);
+            if (names.Count == 0) return null;
+
+            object item = null;
+            Attachments all = null;
+            var result = new System.Collections.Generic.List<Attachment>();
+            try
+            {
+                IntPtr downRoot = GetAncestor(_downHwnd, GA_ROOT);
+                if (downRoot != IntPtr.Zero && downRoot == GetExplorerRootWindow())
+                {
+                    Selection selection = _explorer?.Selection;
+                    if (selection != null && selection.Count == 1) item = selection[1];
+                    ReleaseIfCom(selection);
+                    source = "Lesebereich";
+                }
+                else if (IsAncestorOfActiveInspector(downRoot))
+                {
+                    item = _app?.ActiveInspector()?.CurrentItem;
+                    source = "geoeffnete E-Mail";
+                }
+
+                if (item is MailItem mail) all = mail.Attachments;
+                if (all == null) return null;
+
+                Attachment best = null;
+                int bestLength = 0;
+                for (int i = 1; i <= all.Count; i++)
+                {
+                    Attachment candidate = all[i];
+                    string fileName = SafeFileName(candidate);
+                    bool matches = !string.IsNullOrWhiteSpace(fileName) && names.Exists(n =>
+                        !string.IsNullOrWhiteSpace(n) && n.IndexOf(fileName, StringComparison.OrdinalIgnoreCase) >= 0);
+
+                    if (matches && fileName.Length > bestLength)
+                    {
+                        ReleaseIfCom(best);
+                        best = candidate;
+                        bestLength = fileName.Length;
+                    }
+                    else
+                    {
+                        ReleaseIfCom(candidate);
+                    }
+                }
+
+                if (best != null) result.Add(best);
+                return result;
+            }
+            catch (System.Exception ex)
+            {
+                Logger.LogError("Anhang unter dem Zeiger konnte nicht ermittelt werden", ex);
+                ReleaseAttachments(result);
+                return null;
+            }
+            finally
+            {
+                ReleaseIfCom(all);
+                ReleaseIfCom(item);
             }
         }
 
@@ -769,6 +1142,8 @@ namespace AbasOutlookAddin
         {
             if (_disposed) return;
             _disposed = true;
+            _keyboard?.Dispose();
+            _keyboard = null;
             ReleaseCapturedAttachments();
             if (_hookId != IntPtr.Zero)
             {

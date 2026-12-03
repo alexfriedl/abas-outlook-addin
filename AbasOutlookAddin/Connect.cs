@@ -49,7 +49,7 @@ namespace AbasOutlookAddin
                 _outlookApp.Explorers.NewExplorer += Explorers_NewExplorer;
 
                 Logger.Log("ABAS Outlook Add-in erfolgreich geladen " +
-                           "(Ziehen mit der RECHTEN Maustaste; die linke bleibt bei Outlook).");
+                           "(Ziehen mit LINKER Maustaste + gehaltener Taste A; ohne A bleibt alles bei Outlook).");
             }
             catch (System.Exception ex)
             {
